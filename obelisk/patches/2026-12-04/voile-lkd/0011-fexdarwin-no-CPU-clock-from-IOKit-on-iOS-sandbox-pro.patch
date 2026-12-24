@@ -1,5 +1,5 @@
 From e1e02b697165eb224bd58d9efadf3f45eb07e852 Mon Sep 17 00:00:00 2001
-From: Twenty <a436389272636@gmail.com>
+From: Twenty <299569554+User-8753102@users.noreply.github.com>
 Date: Fri, 4 Dec 2026 12:12:58 +0100
 Subject: [PATCH 11/12] fexdarwin: no CPU clock from IOKit on iOS (sandbox),
  procfs unchanged there

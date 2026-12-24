@@ -1,5 +1,5 @@
 From 18e66cdff931448647e4ab5199a9bcd438e5cb79 Mon Sep 17 00:00:00 2001
-From: Twenty <a436389272636@gmail.com>
+From: Twenty <299569554+User-8753102@users.noreply.github.com>
 Date: Fri, 4 Dec 2026 12:23:56 +0100
 Subject: [PATCH 12/12] lkd: System V semaphores build on iOS (no libproc: a
  dead host process is told by kill)
