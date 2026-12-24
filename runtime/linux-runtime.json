@@ -1,7 +1,7 @@
 {
-  "version": "v26.3.0-25",
-  "url": "https://github.com/Zagrios/Voile/releases/download/v26.3.0-25/voile-v26.3.0-25.tar.xz",
-  "sha256": "7dc0785255779b0aefdbf22da4eea3a49665799ef7c8239fc6653b07b8ad9d6a",
-  "size": 505893964,
-  "page": "https://github.com/Zagrios/Voile/releases/tag/v26.3.0-25"
+  "version": "v26.3.0-28",
+  "url": "https://github.com/Zagrios/Voile/releases/download/v26.3.0-28/voile-v26.3.0-28.tar.xz",
+  "sha256": "c78a0422e153bece1366054dd9c0882d3de838b86a276fb0a47f232c39cc4ae5",
+  "size": 605112556,
+  "page": "https://github.com/Zagrios/Voile/releases/tag/v26.3.0-28"
 }

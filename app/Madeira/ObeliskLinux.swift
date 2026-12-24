@@ -48,6 +48,7 @@ final class ObeliskLinuxSession: ObservableObject {
     private var gameKey: String?
     private var logURL: URL?
     private var timer: Timer?
+    private var metrics: ObeliskLinuxMetrics?
     private var loadingProgress = LinuxLaunchProgress()
     private var loadingLog: FileHandle?
     var loadingDescription: String { loadingProgress.current.label }
@@ -291,6 +292,7 @@ final class ObeliskLinuxSession: ObservableObject {
                 DispatchQueue.main.async {
                     self.running = false
                     self.timer?.invalidate(); self.timer = nil
+                    self.metrics?.stop(); self.metrics = nil
                     self.status = error.localizedDescription + " Restart Madeira before another session."
                     self.refreshOutput()
                     self.writeResult(exitCode: nil, verified: false)
@@ -304,6 +306,7 @@ final class ObeliskLinuxSession: ObservableObject {
         try? loadingLog?.close(); loadingLog = nil
         running = false
         timer?.invalidate(); timer = nil
+        metrics?.stop(); metrics = nil
         refreshOutput()
         let passed = code == 0 && (mode == .diagnostic ? commandMarkersFound() : windowsCreated > 0 && presentations > 0)
         if mode == .game { showDesktop = false }
@@ -522,6 +525,9 @@ struct ObeliskLinuxGame {
     var registry: String? = nil
     var licenseFolder: URL? = nil
     var driveCLink: String? = nil
+    /// Steam Big Picture test: Valve's client writes into its own folder, so /opt/game is mounted
+    /// read-write for it. Every other game keeps the read-only mount.
+    var writable = false
 }
 
 extension ObeliskLinuxSession {
@@ -560,6 +566,7 @@ extension ObeliskLinuxSession {
     set -u
     args_file=/home/user/.obelisk-args
     stop_file=/home/user/.obelisk-stop
+    guard_file=/home/user/.obelisk-memory-guard
     exe=$1
     [ -f "$args_file" ] || { echo "[linux-game] arguments missing" >&2; exit 2; }
     set --
@@ -621,14 +628,39 @@ extension ObeliskLinuxSession {
             echo "[linux-game] launcher ended, status $status; waiting for the stop request" >&2
         fi
         if [ -e "$stop_file" ]; then /opt/wine/bin/wineserver -k; break; fi
-        sleep 15
+        # Memory guard (2 Dec 2026): the app saw too little room left before iOS's limit.
+        if [ -e "$guard_file" ]; then
+            echo "[linux-game] memory guard: stopping the game before iOS stops Madeira" >&2
+            /opt/wine/bin/wineserver -k; status=${status:-137}; break
+        fi
+        sleep 1
     done
     exit "${status:-0}"
     """
 
-    /// Wine from the bundle (the same build as the diagnostic), copied once to Application Support.
+    /// The installed runtime's own Linux Wine (Voile v26.3.0-26 on: linux/wine, with the 32-bit DLLs
+    /// WoW64 needs and the nptunix that matches linux/windows), else the Wine bundled in the app.
+    static var runtimeWine: URL? {
+        let wine = linuxSupport.appendingPathComponent("runtime/wine", isDirectory: true)
+        // fileExists, not isExecutableFile: access(X_OK) fails on the app's data container, where the bundled Wine copy
+        // runs too (seen on iPhone, 5 Dec 2026: every K3 test ran the bundled Wine -24 with the -26 runtime).
+        return FileManager.default.fileExists(atPath: wine.appendingPathComponent("bin/wineserver").path) ? wine : nil
+    }
+
+    /// /opt/obelisk of the runtime (linux/guest), which the rootfs's /etc/ld.so.preload names.
+    static var runtimeGuest: URL? {
+        let guest = linuxSupport.appendingPathComponent("runtime/guest", isDirectory: true)
+        return FileManager.default.fileExists(atPath: guest.path) ? guest : nil
+    }
+
+    /// Wine from the runtime when it has one, else from the bundle (the same build as the
+    /// diagnostic), copied once to Application Support.
     private static func prepareWine() throws -> URL {
         let fm = FileManager.default
+        if let wine = runtimeWine {
+            LogStore.shared.log("[obelisk-linux] Wine from the runtime: \(wine.path)")
+            return wine
+        }
         guard let source = Bundle.main.url(forResource: "obelisk-guestfiles", withExtension: nil),
               let version = try? String(contentsOf: source.appendingPathComponent("runtime-id.txt"), encoding: .utf8) else {
             throw Failure.message("The Linux guest runtime is missing from this build.")
@@ -832,11 +864,20 @@ extension ObeliskLinuxSession {
         for (key, value) in [
             ("LKD_SWAP_MIN_MB", "1"), ("LKD_RAM_BUDGET_MB", String(ramBudgetMiB)), ("OBH_RAM_BUDGET_MENU_MB", "0"),
             ("OBH_JIT_PARK_FUTEX", "1"), ("OBH_CONTEXT_CAPS", "4"), ("OBH_GAME_GENERATION", "1"),
-            ("OBH_LOOKUP_VM_GB", "4"), ("OBH_FEX_CONFIG", "MULTIBLOCK=1"), ("OBH_MULTIBLOCK_GAME_ONLY", "1"),
+            ("OBH_LOOKUP_VM_GB", "4"), ("OBH_FEX_CONFIG", (["MULTIBLOCK=1"] + LinuxEngineTuning.fexOptions()).joined(separator: ";")),
+            ("OBH_MULTIBLOCK_GAME_ONLY", "1"),
             ("OBH_SMC_GAME_NONE", "1"), ("OBH_JIT_PARK_LAZY", "1"), ("OBH_JIT_PARK_NTSYNC", "1"),
             ("LKD_FS_CACHE", "1"), ("FEXDARWIN_ROOT_RO", "1"),
         ] { setenv(key, value, 1) }
         for key in ["OBH_PROFILE", "LKD_FS_STATS", "FEXDARWIN_GUARD_EXCLUDE", "OBH_UNCAPPED", "OBH_NO_ARENA", "OBH_TRACE_SIGNALS"] { unsetenv(key) }
+        // 8 Dec 2026: Settings › Runtimes › Wine Linux › Engine profiling. OBH_PROFILE samples every host thread
+        // every 10 ms (Engine.cpp, <engine log>.profil, 900 s at most); LKD_FS_STATS prints path lookups per mount
+        // every 5 s in the engine log. Diagnostic only: it costs a little CPU.
+        if LinuxEngineTuning.profiling() {
+            setenv("OBH_PROFILE", "1", 1)
+            setenv("LKD_FS_STATS", "1", 1)
+        }
+        LogStore.shared.log("[obelisk-linux] FEX options: \(getenv("OBH_FEX_CONFIG").map { String(cString: $0) } ?? "") profiling=\(LinuxEngineTuning.profiling() ? 1 : 0)")
     }
 
     /// Starts a library game under Wine Linux. Called by ContentView with JIT enabled and before any
@@ -925,6 +966,7 @@ extension ObeliskLinuxSession {
                 try Self.launchScript.write(to: script, atomically: true, encoding: .utf8)
                 chmod(script.path, 0o755)
                 try? fm.removeItem(at: home.appendingPathComponent(".obelisk-stop"))
+                try? fm.removeItem(at: home.appendingPathComponent(".obelisk-memory-guard"))
                 try Self.writeArguments(arguments, to: home.appendingPathComponent(".obelisk-args"))
                 try Self.writeGuestExtras(game, home: home)
                 let logs = LibraryModel.documents.appendingPathComponent("logs", isDirectory: true)
@@ -940,7 +982,11 @@ extension ObeliskLinuxSession {
                 for path in [wine.path, home.path, game.folder.path, socketDirectory] where path.contains(";") || path.contains("=") {
                     throw Failure.message("A Linux mount path contains a separator: \(path)")
                 }
-                setenv("FEXDARWIN_BIND", "/opt/wine=\(wine.path):ro;/home/user=\(home.path);/opt/game=\(game.folder.path):ro;/run/obelisk=\(socketDirectory)", 1)
+                let guestBind = Self.runtimeGuest.map { ";/opt/obelisk=\($0.path):ro" } ?? ""
+                if let g = Self.runtimeGuest, g.path.contains(";") || g.path.contains("=") {
+                    throw Failure.message("A Linux mount path contains a separator: \(g.path)")
+                }
+                setenv("FEXDARWIN_BIND", "/opt/wine=\(wine.path):ro;/home/user=\(home.path);/opt/game=\(game.folder.path)\(game.writable ? "" : ":ro");/run/obelisk=\(socketDirectory)\(guestBind)", 1)
                 Self.applyGameEnvironment(ramBudgetMiB: ramBudgetMiB)
                 setenv("FEXDARWIN_TRACE", "0", 1)
                 // (linux-profile-trace) the engine's own per-process profile (CPU, syscalls, JIT, SMC faults),
@@ -984,6 +1030,26 @@ extension ObeliskLinuxSession {
                     unsetenv("LKD_SWAP_DONOR")
                 }
                 LogStore.shared.log("[obelisk-linux] game=\(game.key) arena=\(game.arenaMB)MB swap=\(swap.mebibytes)MiB donor=\(donorBytes >> 20)MiB ram_budget=\(ramBudgetMiB)MiB starting")
+                let guardMiB = LinuxMemoryGuardSettings.selected()
+                let metricsURL = log.deletingPathExtension().appendingPathExtension("metrics.csv")
+                let info = Bundle.main.infoDictionary ?? [:]
+                let header = [
+                    "Madeira \(info["CFBundleShortVersionString"] ?? "?") (\(info["CFBundleVersion"] ?? "?")) mesure donneur/swap",
+                    "game=\(game.key) engine_log=\(log.lastPathComponent) started=\(ISO8601DateFormatter().string(from: Date()))",
+                    "swap_mib=\(swap.mebibytes) donor_requested_mib=\(donorMiB) donor_granted_mib=\(donorBytes >> 20) ram_budget_mib=\(ramBudgetMiB) memory_guard_mib=\(guardMiB) arena_mib=\(game.arenaMB)",
+                ]
+                DispatchQueue.main.sync {
+                    self.metrics = ObeliskLinuxMetrics(url: metricsURL, header: header, guardMiB: guardMiB, onGuard: { available in
+                        FileManager.default.createFile(atPath: home.appendingPathComponent(".obelisk-memory-guard").path, contents: nil)
+                        LogStore.shared.log("[obelisk-linux] memory guard: \(available >> 20) MiB left before iOS's limit (margin \(guardMiB) MiB): stopping the game", level: .error)
+                        DispatchQueue.main.async { self.status = "Memory guard: stopping \(self.gameTitle) before iOS closes Madeira…" }
+                    }) {
+                        let times = self.frameTimes(windowMs: 1000, capacity: 2048)
+                        return (self.gameFrames, times.intervals, times.sinceLast, self.loadingProgress.current.key)
+                    }
+                    if self.metrics == nil { LogStore.shared.log("[obelisk-linux] metrics file could not be opened", level: .error) }
+                    else { LogStore.shared.log("[obelisk-linux] metrics: \(metricsURL.lastPathComponent), 1 row/s, memory guard \(guardMiB) MiB") }
+                }
                 let argv = ["/bin/sh", "/home/user/.obelisk-launch", "/opt/game/" + game.program]
                 let strings = argv.map { strdup($0)! }
                 defer { strings.forEach { free($0) } }
@@ -1086,6 +1152,7 @@ extension ObeliskLinuxSession {
             guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw LinuxRuntimeError.message("no feed") }
             let found = try JSONDecoder().decode(LinuxRuntimeRelease.self, from: data)
             guard found.sha256.count == 64, found.url.scheme == "https" else { throw LinuxRuntimeError.message("bad feed") }
+            guard found.notOlderThanPinned else { throw LinuxRuntimeError.message("feed names \(found.version), older than this engine's") }
             release = found
         } catch {
             release = .pinned
@@ -1224,16 +1291,30 @@ struct ObeliskLinuxSettingsSection: View {
     @State private var removeError: String?
     @AppStorage(LinuxSwapSettings.key) private var swapGiB = LinuxSwapPolicy.defaultGiB
     @AppStorage(LinuxDonorSettings.key) private var donorGiB = 0
+    @AppStorage(LinuxMemoryGuardSettings.key) private var guardMiB = LinuxMemoryGuardSettings.defaultMiB
+    @AppStorage(LinuxEngineTuning.codeCacheKey) private var codeCache = 0
+    @AppStorage(LinuxEngineTuning.profileKey) private var profiling = false
+    @State private var codeCacheBytes: Int64 = 0
     @State private var freeStorage: Int64?
 
-    /// The runtime's version (runtime.json copied with the rootfs) and copy date (state file).
-    private var statusText: String {
-        guard installed else { return "Not installed" }
+    /// The installed runtime's version (runtime.json copied with the rootfs).
+    private var installedVersion: String? {
+        guard installed else { return nil }
         let base = ObeliskLinuxSession.linuxSupport.appendingPathComponent("runtime")
-        let version = (try? Data(contentsOf: base.appendingPathComponent("runtime.json")))
+        return (try? Data(contentsOf: base.appendingPathComponent("runtime.json")))
             .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
             .flatMap { $0["version"] as? String }
-        return "Installed" + (version.map { " (\($0))" } ?? "")
+    }
+
+    /// An installed runtime that is not the release this build's engine works with.
+    private var updateAvailable: Bool {
+        guard installed, let version = installedVersion else { return false }
+        return version != runtime.release.version
+    }
+
+    private var statusText: String {
+        guard installed else { return "Not installed" }
+        return "Installed" + (installedVersion.map { " (\($0))" } ?? "")
     }
 
     var body: some View {
@@ -1254,14 +1335,47 @@ struct ObeliskLinuxSettingsSection: View {
             }.disabled(session.running || session.requiresRestart)
             Text("Memory a Madeira extension gives the game before the swap file, at RAM speed and outside the app's memory limit (Madeira's donor pool). It uses the phone's free RAM: for 12 GB iPhones. With Swap Off it replaces the swap file; what it cannot cover stays in RAM.")
                 .font(.caption).foregroundStyle(.secondary)
+            Picker("Memory guard", selection: $guardMiB) {
+                ForEach(LinuxMemoryGuardSettings.choices, id: \.self) { size in
+                    Text(size == 0 ? "Off" : "\(size) MB left").tag(size)
+                }
+            }.disabled(session.running || session.requiresRestart)
+            Text("When the room left before iOS's memory limit for Madeira falls under this margin, Madeira stops the game so that the game ends instead of iOS closing the app. Donated memory and swap do not count toward that limit. Off: iOS's limit only.")
+                .font(.caption).foregroundStyle(.secondary)
+            Picker("FEX code cache", selection: $codeCache) {
+                Text("Off").tag(0)
+                Text("Check").tag(1)
+                Text("On").tag(2)
+            }.disabled(session.running || session.requiresRestart)
+            Text("Keeps the code FEX translated for the game on this iPhone, so the next start reuses it instead of translating again: shorter loading and fewer hitches the first time a scene appears. Check translates anyway and compares with the cache, writing any difference to the engine log. Experimental (ADR-0047). The game cannot see it: it is the emulator's own code. Cache: \(ByteCountFormatter.string(fromByteCount: codeCacheBytes, countStyle: .file)).")
+                .font(.caption).foregroundStyle(.secondary)
+            if codeCacheBytes > 0 && !session.running && !session.requiresRestart {
+                Button("Clear the code cache", role: .destructive) {
+                    try? LinuxEngineTuning.clearCache()
+                    codeCacheBytes = LinuxEngineTuning.cacheBytes()
+                }
+            }
+            Toggle("Engine profiling", isOn: $profiling).disabled(session.running || session.requiresRestart)
+            Text("Records where the engine spends its time (every thread, every 10 ms, first 15 minutes) next to the engine log, for a bug report or an optimisation. Costs a little speed: leave it off to play.")
+                .font(.caption).foregroundStyle(.secondary)
             if let removeError { Text(removeError).font(.caption).foregroundStyle(.red) }
             if let text = runtime.status { Text(text).font(.caption) }
             if case .downloading(let f) = runtime.phase { ProgressView(value: f) }
             if case .installing(let f) = runtime.phase { ProgressView(value: f) }
             if let error = runtime.error { Text(error).font(.caption).foregroundStyle(.red) }
             if !session.running && !session.requiresRestart && !runtime.busy {
-                Button { runtime.download() } label: {
-                    Label(installed ? "Download again" : "Download and install", systemImage: "arrow.down.circle")
+                if updateAvailable {
+                    /* Update: the new release is downloaded and unpacked next to the old one, which is removed only
+                     * once the new one is complete (LinuxRuntimeModel.install). Game prefixes are kept. */
+                    Button { runtime.download() } label: {
+                        Label("Update to Voile \(runtime.release.version)", systemImage: "arrow.triangle.2.circlepath.circle")
+                    }
+                    Text("This build of Madeira works with Voile \(runtime.release.version); \(installedVersion ?? "another version") is installed. The update replaces it once the new runtime is unpacked: no need to remove it first. Each game's Linux prefix is kept; reset a game's prefix in Game details if it does not start.")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else {
+                    Button { runtime.download() } label: {
+                        Label(installed ? "Download again" : "Download and install", systemImage: "arrow.down.circle")
+                    }
                 }
                 Button { importing = true } label: { Label("Install from a file…", systemImage: "folder") }
                 Link(destination: runtime.release.page) {
@@ -1294,6 +1408,7 @@ struct ObeliskLinuxSettingsSection: View {
             installed = ObeliskLinuxSession.complete(ObeliskLinuxSession.runtimeState)
             swapGiB = LinuxSwapPolicy(swapGiB).gibibytes
             freeStorage = LinuxSwapSettings.freeBytes(at: FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0])
+            codeCacheBytes = LinuxEngineTuning.cacheBytes()
         }
         .onChange(of: swapGiB) { _, _ in
             freeStorage = LinuxSwapSettings.freeBytes(at: FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0])

@@ -26,7 +26,9 @@ if [ -z "${MADEIRA_ONLY:-}" ]; then
     rm -f "$OBJ_DIR"/*.o "$OBJ_DIR"/*.err
 fi
 
-COMMON_FLAGS="-arch arm64 -isysroot $SDK -miphoneos-version-min=18.0 -fblocks -O2"
+# No builder paths in the shipped library (assert __FILE__, LLVM headers).
+PATH_MAP_FLAGS="-ffile-prefix-map=$REPO_ROOT=. -ffile-prefix-map=$HOME=/builder"
+COMMON_FLAGS="-arch arm64 -isysroot $SDK -miphoneos-version-min=18.0 -fblocks -O2 $PATH_MAP_FLAGS"
 INCLUDES="-I$DXMT_ROOT/include -I$DXMT_ROOT/libs -I$DXMT_SRC/winemetal -I$DXMT_SRC/airconv"
 INCLUDES_DIRECTX="-I$DXMT_ROOT/include/native/directx -I$DXMT_ROOT/include/native/windows"
 INCLUDES_SHADERS="-I$BUILD_DIR/shader-headers"
@@ -214,8 +216,10 @@ for name in air_msad air_samplepos air_tessellation; do
     src="$DXMT_SRC/airconv/shaders/$name.metal"
     dst="$BUILD_DIR/shader-headers/$name.h"
     if [ ! -f "$dst" ] || [ "$src" -nt "$dst" ] || [ "$0" -nt "$dst" ]; then
-        xcrun -sdk macosx metal -std="$DXMT_METAL_STD" --target=air64-apple-macos14.0 \
-            -o "$BUILD_DIR/shader-headers/$name.air" -c "$src"
+        # From stdin: the Metal front end records the source's real path in the
+        # AIR module whatever -ffile-prefix-map says, and the AIR is embedded.
+        xcrun -sdk macosx metal -std="$DXMT_METAL_STD" --target=air64-apple-macos14.0 $PATH_MAP_FLAGS \
+            -o "$BUILD_DIR/shader-headers/$name.air" -x metal -c - < "$src"
         xxd -n "$name" -i "$BUILD_DIR/shader-headers/$name.air" "$dst"
     fi
 done
@@ -284,7 +288,7 @@ if [ ! -f "$BUILD_DIR/shader-headers/dxmt_command.h" ] \
    || [ "$0" -nt "$BUILD_DIR/shader-headers/dxmt_command.h" ]; then
     mkdir -p "$BUILD_DIR/shader-headers"
     (cd "$BUILD_DIR/shader-headers" \
-     && xcrun -sdk macosx metal -std="$DXMT_METAL_STD" --target=air64-apple-macos14.0 \
+     && xcrun -sdk macosx metal -std="$DXMT_METAL_STD" --target=air64-apple-macos14.0 $PATH_MAP_FLAGS \
           -o dxmt_command.air -c "$DXMT_SRC/dxmt/dxmt_command.metal" \
      && xcrun -sdk macosx metallib -o dxmt_command.metallib dxmt_command.air \
      && xxd -n dxmt_command -i dxmt_command.metallib dxmt_command.h)

@@ -4,8 +4,10 @@
 // Wine Linux's runtime, installed from a Voile release (github.com/Zagrios/Voile, GPL-3.0),
 // the same archive Obelisk downloads on macOS. Madeira does not redistribute it: the app
 // downloads it from Zagrios's release, or unpacks a copy the player downloaded from there.
-// Only three parts of the archive are kept: linux/root (the Debian rootfs), linux/windows
-// (Neptune's guest DLLs that match it) and runtime.json. Symbolic links are made as they are
+// Five parts of the archive are kept: linux/root (the Debian rootfs), linux/windows
+// (Neptune's guest DLLs that match it), linux/wine (the release's Linux Wine, with its 32-bit
+// DLLs for WoW64, used instead of the Wine bundled in the app), linux/guest (/opt/obelisk, which
+// the rootfs's ld.so.preload names) and runtime.json. Symbolic links are made as they are
 // in the archive. Log tag: [linux-runtime].
 //
 // Which release: runtime/linux-runtime.json in Madeira's repository names the release this
@@ -27,16 +29,23 @@ struct LinuxRuntimeRelease: Codable, Equatable {
     var page: URL
 
     static let pinned = LinuxRuntimeRelease(
-        version: "v26.3.0-25",
-        url: URL(string: "https://github.com/Zagrios/Voile/releases/download/v26.3.0-25/voile-v26.3.0-25.tar.xz")!,
-        sha256: "7dc0785255779b0aefdbf22da4eea3a49665799ef7c8239fc6653b07b8ad9d6a",
-        size: 505_893_964,
-        page: URL(string: "https://github.com/Zagrios/Voile/releases/tag/v26.3.0-25")!)
+        version: "v26.3.0-28",
+        url: URL(string: "https://github.com/Zagrios/Voile/releases/download/v26.3.0-28/voile-v26.3.0-28.tar.xz")!,
+        sha256: "c78a0422e153bece1366054dd9c0882d3de838b86a276fb0a47f232c39cc4ae5",
+        size: 605_112_556,
+        page: URL(string: "https://github.com/Zagrios/Voile/releases/tag/v26.3.0-28")!)
 
     /// Kept up to date in Madeira's repository when a newer runtime is checked with this engine.
     /// Madeira's own repository (camhoc/Madeira, main), so the release URL and its SHA-256 are Madeira's choice,
     /// not a third party's. Until runtime/linux-runtime.json is on main the fetch fails and the pin above is used.
     static let feed = URL(string: "https://raw.githubusercontent.com/camhoc/Madeira/main/runtime/linux-runtime.json")!
+
+    /// Whether this release is at least the pinned one (the feed must not take the runtime back below the
+    /// release this build's engine was built for: v26.3.0-28's Neptune submits to its ring without a lock and
+    /// its LKD serves ntsync and futexes with fewer locks).
+    var notOlderThanPinned: Bool {
+        version.compare(Self.pinned.version, options: .numeric) != .orderedAscending
+    }
 }
 
 enum LinuxRuntimeError: LocalizedError {
@@ -67,7 +76,7 @@ enum LinuxRuntimeInstaller {
         guard !entry.hasPrefix("/"), !parts.contains(".."), !parts.contains("."), parts.count >= 2,
               parts[0].hasPrefix("voile-") else { return nil }
         if parts.count == 2, parts[1] == "runtime.json" { return "runtime.json" }
-        guard parts.count >= 3, parts[1] == "linux", parts[2] == "root" || parts[2] == "windows" else { return nil }
+        guard parts.count >= 3, parts[1] == "linux", ["root", "windows", "wine", "guest"].contains(parts[2]) else { return nil }
         return parts[2...].joined(separator: "/")
     }
 

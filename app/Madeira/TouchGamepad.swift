@@ -39,7 +39,7 @@ enum TouchPadAction {
         "Menu": 0x0010, "View": 0x0020, "Guide": 0x0400
     ]
     static func supported(_ name: String) -> Bool {
-        buttons[name] != nil || ["LT", "RT", "LS", "RS", dpad8].contains(name)
+        buttons[name] != nil || ["LT", "RT", "LS", "RS", dpad8, SteeringWheel.action].contains(name)
     }
 
     // touch-dpad8 (Dec 21 2026, Discord player Anji Mito's "An Eight way D-pad"; the maintainer's go):
@@ -54,7 +54,7 @@ enum TouchPadAction {
     // a controller button with Latch on is pressed by one tap and let go by the next, like the
     // key and mouse buttons' Latch. Sticks and the 8-way D-pad are directional and never latch.
     // Off: env.MADEIRA_PAD_LATCH = 0 (or env.MADEIRA_BUTTON_LATCH = 0) hides it and ignores saved ones.
-    static func latchable(_ name: String) -> Bool { supported(name) && !["LS", "RS", dpad8].contains(name) }
+    static func latchable(_ name: String) -> Bool { supported(name) && !["LS", "RS", dpad8, SteeringWheel.action].contains(name) }
     // touch-pad-min-hold (Dec 22 2026; the idea, "TouchTapLatch", from upstream Madeira PR 681 by
     // Muhammad Mugni Hadi): the game reads player 1 as a snapshot, so a tap shorter than the time
     // between two of its reads was never seen (33 ms apart at 30 fps, more in a slow scene). A quick
@@ -68,7 +68,7 @@ enum TouchPadAction {
     }
     /// Seconds a lifted button still has to stay down after being held for `held` seconds.
     static func remainingHold(_ name: String, held: Double, minimum: Double) -> Double {
-        guard supported(name), !["LS", "RS"].contains(name), held.isFinite else { return 0 }
+        guard supported(name), !["LS", "RS", SteeringWheel.action].contains(name), held.isFinite else { return 0 }
         return max(0, minimum - max(0, held))
     }
 
@@ -101,7 +101,47 @@ enum TouchPadAction {
         let (x, y) = vector(x: x, y: y)
         if name == "LS" { result.lx = GamepadSample.axis(x); result.ly = GamepadSample.axis(y) }
         if name == "RS" { result.rx = GamepadSample.axis(x); result.ry = GamepadSample.axis(y) }
+        // The wheel steers the left stick's X axis only; `x` is its turn, -1...1.
+        if name == SteeringWheel.action { result.lx = GamepadSample.axis(x) }
         return result
+    }
+}
+
+/// On-screen steering wheel (pad action "Wheel"). Turning the finger around the
+/// wheel's centre, not dragging it, steers: the left stick's X axis follows the
+/// wheel's angle in proportion, full deflection at `lockDegrees` either way.
+/// The wheel starts straight under every new touch and the overlay drops the
+/// hold on release, so the stick returns to centre when the finger lifts.
+struct SteeringWheel: Equatable {
+    static let action = "Wheel"
+    /// Turn, in degrees, that gives full lock (stick X at ±1).
+    static let lockDegrees = 90.0
+    /// Inside this fraction of the radius the finger's angle swings wildly for a
+    /// tiny move, so it is not tracked there; leaving the hub re-anchors without a jump.
+    static let hubFraction = 0.2
+
+    /// Current wheel angle in degrees, clockwise positive, within ±lockDegrees.
+    private(set) var degrees = 0.0
+    private var lastAngle: Double?
+
+    /// -1 (full left) ... 1 (full right).
+    var turn: Double { degrees / Self.lockDegrees }
+
+    /// Feed the finger's offset from the wheel's centre in SCREEN coordinates
+    /// (y grows downward, so a growing atan2 angle is a clockwise turn).
+    /// Returns the new turn.
+    @discardableResult
+    mutating func track(dx: Double, dy: Double, radius: Double) -> Double {
+        guard dx.isFinite, dy.isFinite, radius > 0,
+              hypot(dx, dy) >= radius * Self.hubFraction else { lastAngle = nil; return turn }
+        let angle = atan2(dy, dx) * 180 / .pi
+        if let last = lastAngle {
+            var delta = angle - last
+            if delta > 180 { delta -= 360 } else if delta < -180 { delta += 360 }
+            degrees = min(max(degrees + delta, -Self.lockDegrees), Self.lockDegrees)
+        }
+        lastAngle = angle
+        return turn
     }
 }
 
@@ -152,7 +192,86 @@ struct TouchGamepadState {
         return result
     }
 }
+/// Slide between controller buttons: a finger that leaves a button releases it,
+/// and the button it slides onto is pressed, without lifting (A/B/A/B through a
+/// cutscene, or B held then rolled onto A). Buttons and triggers only; sticks
+/// and the wheel keep their finger. Frames are in one shared coordinate space.
+enum PadSlideHit {
+    /// A held button keeps the finger this far outside its edge, so a thumb
+    /// resting on the rim does not flicker between pressed and released.
+    static let keepSlop = 10.0
+
+    static func isSlideButton(_ name: String) -> Bool {
+        TouchPadAction.buttons[name] != nil || name == "LT" || name == "RT"
+    }
+
+    /// Round controls (a square frame) are hit as circles, the others
+    /// (shoulders, Start/Select) as their rectangle.
+    static func contains(_ r: CGRect, _ p: CGPoint, slop: Double) -> Bool {
+        guard r.width > 0, r.height > 0, p.x.isFinite, p.y.isFinite else { return false }
+        if abs(r.width - r.height) < 0.5 {
+            return hypot(p.x - r.midX, p.y - r.midY) <= r.width / 2 + slop
+        }
+        return r.insetBy(dx: -slop, dy: -slop).contains(p)
+    }
+
+    /// Which frame the finger at `p` holds: the current one while it is still
+    /// within `keepSlop`, else the frame it is inside whose centre is nearest,
+    /// else none (the finger is between buttons: nothing is pressed).
+    static func pick(_ p: CGPoint, frames: [CGRect], current: Int?) -> Int? {
+        if let c = current, frames.indices.contains(c), contains(frames[c], p, slop: keepSlop) { return c }
+        var best: (Int, Double)?
+        for (i, r) in frames.enumerated() where contains(r, p, slop: 0) {
+            let d = hypot(p.x - r.midX, p.y - r.midY)
+            if best == nil || d < best!.1 { best = (i, d) }
+        }
+        return best?.0
+    }
+}
+
 // MARK: - UIKit touch lifetime
+
+/// Who holds which button while fingers slide between them (PadSlideHit).
+/// env.MADEIRA_PAD_SLIDE = 0 turns sliding off: a finger then keeps the button
+/// it went down on until it lifts, as before.
+@MainActor final class PadSlide {
+    static let shared = PadSlide()
+    static var enabled: Bool { MadeiraConfig.flag("MADEIRA_PAD_SLIDE") }
+    private let views = NSHashTable<TouchPadView>.weakObjects()
+    /// Finger owner → the button view it presses now.
+    private var target: [UUID: TouchPadView] = [:]
+
+    func register(_ v: TouchPadView) { views.add(v) }
+    func unregister(_ v: TouchPadView) { views.remove(v) }
+
+    func holders(of v: TouchPadView) -> Int { target.values.filter { $0 === v }.count }
+
+    /// The button under a finger at `p` (window coordinates).
+    func view(at p: CGPoint, owner: UUID) -> TouchPadView? {
+        let candidates = views.allObjects.filter { $0.window != nil && !$0.isHidden && PadSlideHit.isSlideButton($0.action) }
+        let frames = candidates.map { $0.convert($0.bounds, to: nil) }
+        let current = target[owner].flatMap { t in candidates.firstIndex { $0 === t } }
+        return PadSlideHit.pick(p, frames: frames, current: current).map { candidates[$0] }
+    }
+
+    /// Point `owner`'s finger at `v` (nil: between buttons). The hold is keyed by
+    /// the finger, so pressing the new button replaces the old one's hold.
+    func move(_ owner: UUID, to v: TouchPadView?, haptic: Bool = true) {
+        let old = target[owner]
+        guard old !== v else { return }
+        target[owner] = v
+        if let v {
+            GamepadInput.shared.touch(owner: owner, control: v.control, value: TouchPadAction.sample(v.action))
+            if haptic, TouchControlsModel.shared.hapticsEnabled {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            }
+        } else if let old {
+            GamepadInput.shared.touch(owner: owner, control: old.control, value: nil)
+        }
+        old?.refreshDown(); v?.refreshDown()
+    }
+    func release(_ owner: UUID) { move(owner, to: nil) }
+}
 
 /// UIKit supplies explicit cancellation and independent finger identities;
 /// SwiftUI's DragGesture.onEnded alone cannot release every interrupted press.
@@ -169,10 +288,12 @@ struct TouchPadSurface: UIViewRepresentable {
 }
 
 final class TouchPadView: UIView {
-    private struct Finger { var owner: UUID; var start: CGPoint; var beganAt = CACurrentMediaTime() }
+    private struct Finger { var owner: UUID; var start: CGPoint; var beganAt = CACurrentMediaTime(); var wheel = SteeringWheel() }
     private var fingers: [ObjectIdentifier: Finger] = [:]
-    private var control = UUID()
-    private var action = ""
+    private(set) var control = UUID()
+    private(set) var action = ""
+    /// This finger set slides between buttons (PadSlide); fixed at touch-down.
+    private var slides: Set<ObjectIdentifier> = []
     private var changed: ((CGSize, Bool) -> Void)?
     private var previousSize = CGSize.zero
     /// pad-latch: Latch is on for this button, and whether it is held down now (its own hold owner).
@@ -198,13 +319,20 @@ final class TouchPadView: UIView {
         super.layoutSubviews()
         if previousSize != bounds.size { releaseAll(); previousSize = bounds.size }
     }
-    override func didMoveToWindow() { super.didMoveToWindow(); if window == nil { releaseAll() } }
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window == nil { releaseAll(); PadSlide.shared.unregister(self) } else { PadSlide.shared.register(self) }
+    }
+    /// Pressed look while any sliding finger holds this button.
+    func refreshDown() { changed?(.zero, PadSlide.shared.holders(of: self) > 0) }
     @objc private func interrupted() { releaseAll(); changed?(.zero, false) }
     func releaseAll() {
-        for finger in fingers.values {
+        for (key, finger) in fingers {
+            if slides.contains(key) { PadSlide.shared.release(finger.owner) }
             GamepadInput.shared.touch(owner: finger.owner, control: control, value: nil)
         }
         fingers.removeAll()
+        slides.removeAll()
         if latched {
             latched = false
             GamepadInput.shared.touch(owner: latchOwner, control: control, value: nil)
@@ -225,7 +353,19 @@ final class TouchPadView: UIView {
             return
         }
         for touch in touches {
-            fingers[ObjectIdentifier(touch)] = Finger(owner: UUID(), start: touch.location(in: self))
+            // One hand on the wheel: a second finger would fight the first one's angle.
+            if action == SteeringWheel.action && !fingers.isEmpty { continue }
+            var finger = Finger(owner: UUID(), start: touch.location(in: self))
+            if action == SteeringWheel.action {
+                let c = CGPoint(x: bounds.midX, y: bounds.midY)
+                finger.wheel.track(dx: Double(finger.start.x - c.x), dy: Double(finger.start.y - c.y),
+                                   radius: Double(bounds.width / 2))
+            }
+            fingers[ObjectIdentifier(touch)] = finger
+            if PadSlideHit.isSlideButton(action), PadSlide.enabled {
+                slides.insert(ObjectIdentifier(touch))
+                PadSlide.shared.move(finger.owner, to: self, haptic: false)
+            }
         }
         update(touches)
     }
@@ -233,7 +373,27 @@ final class TouchPadView: UIView {
     private func update(_ touches: Set<UITouch>) {
         guard UIApplication.shared.applicationState == .active else { interrupted(); return }
         for touch in touches {
-            guard let finger = fingers[ObjectIdentifier(touch)] else { continue }
+            guard var finger = fingers[ObjectIdentifier(touch)] else { continue }
+            if slides.contains(ObjectIdentifier(touch)) {
+                let slide = PadSlide.shared
+                slide.move(finger.owner, to: slide.view(at: touch.location(in: nil), owner: finger.owner))
+                continue
+            }
+            if action == SteeringWheel.action {
+                let point = touch.location(in: self), c = CGPoint(x: bounds.midX, y: bounds.midY)
+                let before = finger.wheel.turn
+                let turn = finger.wheel.track(dx: Double(point.x - c.x), dy: Double(point.y - c.y),
+                                              radius: Double(max(1, bounds.width / 2)))
+                fingers[ObjectIdentifier(touch)] = finger
+                // A light tick when the wheel reaches full lock, so the stop can be felt.
+                if abs(turn) >= 1, abs(before) < 1, TouchControlsModel.shared.hapticsEnabled {
+                    UIImpactFeedbackGenerator(style: .rigid).impactOccurred()
+                }
+                GamepadInput.shared.touch(owner: finger.owner, control: control,
+                    value: TouchPadAction.sample(action, x: turn))
+                changed?(CGSize(width: turn, height: 0), true)
+                continue
+            }
             let point = touch.location(in: self)
             // touch-dpad8: the 8-way D-pad reads from its own centre, so the first touch on a
             // corner is already that diagonal; sticks read from where the finger landed.
@@ -257,10 +417,14 @@ final class TouchPadView: UIView {
         }
         for touch in touches {
             guard let finger = fingers.removeValue(forKey: ObjectIdentifier(touch)) else { continue }
+            if slides.remove(ObjectIdentifier(touch)) != nil {
+                PadSlide.shared.release(finger.owner)
+                continue
+            }
             let hold = lifted ? TouchPadAction.remainingHold(action, held: CACurrentMediaTime() - finger.beganAt,
                                                              minimum: GamepadInput.touchMinimumHold) : 0
             GamepadInput.shared.touch(owner: finger.owner, control: control, value: nil, after: hold)
         }
-        if fingers.isEmpty { changed?(.zero, false) }
+        if fingers.isEmpty && PadSlide.shared.holders(of: self) == 0 { changed?(.zero, false) }
     }
 }
