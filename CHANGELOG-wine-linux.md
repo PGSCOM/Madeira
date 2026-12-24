@@ -3,7 +3,11 @@
 ## 0.3.1-eac (local, 24 Dec 2026, not published)
 
 camhoc's Madeira 0.3.1 (willfaust/Madeira `v0.3.1`, build 234) with our Wine Linux route of 0.2.216 carried over.
-Thanks to camhoc for the 0.3.0 changelog mention. Not yet tested on an iPhone.
+Thanks to camhoc for the 0.3.0 changelog mention.
+
+Tested on iPhone 18 Pro Max (24 Dec 2026) with Rocket League and Easy Anti-Cheat, unmodified, in Linux mode, on a fresh
+Linux prefix: window at 5 s, render swapchain at 33 s, "Press Start" screen at 53 s; 129 to 131 FPS at most; the 60
+and 90 FPS limits hold steady, the 120 limit still has small drops (as on the Mac). Not tested on other iPhones.
 
 ### Wine Linux
 - **Voile v26.3.0-28**, the runtime pin of 0.2.216 (0.3.1 itself pinned v26.3.0-25). An installed older runtime
