@@ -2534,6 +2534,8 @@ extension GameRecommendations {
                    programs: ["theescapists2.exe"], steamPrograms: [], list: escapists2),
         SteamTitle(appIDs: [1044620], folders: ["aokana"],
                    programs: ["aokana.exe"], steamPrograms: [], list: aokana),
+        SteamTitle(appIDs: [578330], folders: ["lego city undercover"],
+                   programs: ["legolcur_dx11.exe"], steamPrograms: [], list: legoCityUndercover),
         SteamTitle(appIDs: [105600], folders: ["terraria"],
                    programs: ["terraria.exe"], steamPrograms: [], list: terraria),
         SteamTitle(appIDs: [294100], folders: ["rimworld"],
@@ -2987,6 +2989,23 @@ extension GameRecommendations {
         env.MADEIRA_SUSPEND_LOCK_SAFE = 1
         """,
         avx: false, nvidia: false, wineVCRT: false, display: "fit")
+
+    /// LEGO City Undercover (Steam App ID 578330, 64-bit Direct3D 11). At an iPad's default 1112x832, DXGI lists three modes
+    /// (640x480, 800x600 and that one). The game then asked for a window buffer in format 0x81460001 and a 0x0 picture, both
+    /// most likely read from an empty mode list, and stopped about 2 s in (c0000005 at +0x4441b5, or +0x371b34 once
+    /// it had a window buffer). 1280x720 with user32's mode list and monitor: it starts on an iPad17,3 (player test,
+    /// 2026-12-28, 0.3.23 plus a DXMT patch for that format). The four settings were tested together, not one by one.
+    static let legoCityUndercover = GameRecommendation(
+        id: "lego-city-undercover", title: "LEGO City Undercover", version: 1,
+        config: """
+        # Madeira's recommended settings for LEGO City Undercover.
+        # Reset to Recommended, at the bottom of the game's settings, brings them back.
+        env.MADEIRA_EC_HOOK_TRACE = 0
+        env.DXMT_WSI_MODE_TABLE = 1
+        env.DXMT_WSI_MONITOR_IDENTITY = 1
+        env.DXMT_MODE_LIST_ANY_BPP = 1
+        """,
+        avx: false, nvidia: false, wineVCRT: false, resolution: "1280x720", display: "fit")
 
     /// Terraria (Steam App ID 105600). Device-tested on an iPad Air M4 (2026-11-30, 0.2.183): on 32-bit Wine Mono the world drew
     /// then froze (a guest spin loop, "[mono-site] ml1280 plain guest RWX: SMC detection disabled after the backpatcher was found").
