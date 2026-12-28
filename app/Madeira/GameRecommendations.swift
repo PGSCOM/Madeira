@@ -2994,7 +2994,7 @@ extension GameRecommendations {
     /// (640x480, 800x600 and that one). The game then asked for a window buffer in format 0x81460001 and a 0x0 picture, both
     /// most likely read from an empty mode list, and stopped about 2 s in (c0000005 at +0x4441b5, or +0x371b34 once
     /// it had a window buffer). 1280x720 with user32's mode list and monitor: it starts on an iPad17,3 (player test,
-    /// 2026-12-28, 0.3.23 plus a DXMT patch for that format). The four settings were tested together, not one by one.
+    /// 2026-12-28, on a release build). The four settings were tested together, not one by one.
     static let legoCityUndercover = GameRecommendation(
         id: "lego-city-undercover", title: "LEGO City Undercover", version: 1,
         config: """
