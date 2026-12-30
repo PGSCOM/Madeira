@@ -7905,7 +7905,7 @@ struct MicrophoneSection: View {
     @State private var denied = false
 
     var body: some View {
-        if !entry.runsOnWineLinux {
+        if !entry.runsOnWineLinux || ObeliskLinuxSession.recordsMicrophone {
             let shown = Binding(get: { on }, set: { set($0) })
             Section {
                 Toggle(isOn: shown) {

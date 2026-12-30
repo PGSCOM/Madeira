@@ -39,7 +39,7 @@ static uint64_t now_ns(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
 struct wsd_audio_rt {
   struct wsd_audio_ring *ring;
   uint8_t *data;
-  uint32_t ring_frames, frame_bytes;
+  uint32_t ring_frames, frame_bytes, channels;
   uint8_t silence;
   _Atomic int running, closed;
   _Atomic uint64_t callbacks, consumed, nonSilent;
@@ -80,7 +80,47 @@ static OSStatus audio_render(void *ref, AudioUnitRenderActionFlags *flags, const
 }
 static dispatch_queue_t g_audio_queue;
 
+/* The microphone (WSD_AUDIO_OPEN_INPUT, env.MADEIRA_MICROPHONE = 1). An AudioQueue records, not a RemoteIO unit, so the
+ * game's sound is never stopped to set it up. It converts to the client's rate and sample type and records one channel,
+ * which goes to every channel of the stream. It is open only between START and STOP: iOS shows its microphone mark then. */
+#define MIC_BUFFERS 8 /* of 10 ms */
+static BOOL mic_on(void) {
+#if TARGET_OS_IOS
+  const char *e = getenv("MADEIRA_MICROPHONE");
+  return e && !strcmp(e, "1") && AVAudioApplication.sharedInstance.recordPermission == AVAudioApplicationRecordPermissionGranted;
+#else
+  return NO;
+#endif
+}
+/* `frames` mono samples into the shared ring. The client owns read_frames; what does not fit is lost and counted. */
+static void mic_store(struct wsd_audio_rt *rt, const uint8_t *in, uint32_t frames) {
+  _Atomic uint64_t *wp = (_Atomic uint64_t *)&rt->ring->write_frames, *rp = (_Atomic uint64_t *)&rt->ring->read_frames;
+  uint64_t w = atomic_load_explicit(wp, memory_order_relaxed), r = atomic_load_explicit(rp, memory_order_acquire);
+  uint64_t used = w > r ? w - r : 0;
+  uint32_t space = used >= rt->ring_frames ? 0 : (uint32_t)(rt->ring_frames - used), n = frames < space ? frames : space;
+  uint32_t bytes = rt->frame_bytes / rt->channels;
+  for (uint32_t i = 0; i < n; i++) {
+    uint8_t *frame = rt->data + (size_t)((w + i) % rt->ring_frames) * rt->frame_bytes;
+    for (uint32_t c = 0; c < rt->channels; c++) memcpy(frame + c * bytes, in + (size_t)i * bytes, bytes);
+  }
+  atomic_store_explicit(wp, w + n, memory_order_release);
+  rt->ring->underrun_frames += frames - n;
+  atomic_fetch_add_explicit(&rt->callbacks, 1, memory_order_relaxed);
+  atomic_fetch_add_explicit(&rt->consumed, n, memory_order_relaxed);
+}
+static void mic_callback(void *ref, AudioQueueRef queue, AudioQueueBufferRef buf, const AudioTimeStamp *ts, UInt32 packets,
+                         const AudioStreamPacketDescription *desc) {
+  struct wsd_audio_rt *rt = ref;
+  (void)ts; (void)packets; (void)desc;
+  if (atomic_load_explicit(&rt->running, memory_order_acquire))
+    mic_store(rt, buf->mAudioData, buf->mAudioDataByteSize / (rt->frame_bytes / rt->channels));
+  AudioQueueEnqueueBuffer(queue, buf, 0, NULL); /* refused once the queue is being closed */
+}
+
 @interface WsdAudio : NSObject
+@property BOOL input;           /* the microphone: the server writes the ring and the client reads it */
+@property AudioQueueRef queue;  /* input only, on g_audio_queue only */
+@property uint32_t rate, format;
 @property uint32_t streamId;
 @property AudioComponentInstance unit;
 @property void *map;
@@ -122,7 +162,40 @@ static dispatch_queue_t g_audio_queue;
   if (e != noErr) [self teardown];
   return e;
 }
+/* On g_audio_queue. Records from now on; a queue that a call or Siri ended is replaced. */
+- (void)startInput {
+  [self stopInput];
+  struct wsd_audio_rt *rt = self.rt;
+  AudioStreamBasicDescription f = {0};
+  f.mSampleRate = self.rate;
+  f.mFormatID = kAudioFormatLinearPCM;
+  f.mFormatFlags = kAudioFormatFlagIsPacked | (self.format == WSD_AUDIO_F32 ? kAudioFormatFlagIsFloat
+                                               : self.format == WSD_AUDIO_U8 ? 0 : kAudioFormatFlagIsSignedInteger);
+  f.mFramesPerPacket = 1;
+  f.mChannelsPerFrame = 1;
+  f.mBytesPerFrame = f.mBytesPerPacket = rt->frame_bytes / rt->channels;
+  f.mBitsPerChannel = f.mBytesPerFrame * 8;
+  AudioQueueRef queue = NULL;
+  OSStatus e = AudioQueueNewInput(&f, mic_callback, rt, NULL, NULL, 0, &queue);
+  for (int i = 0; e == noErr && i < MIC_BUFFERS; i++) {
+    AudioQueueBufferRef buf;
+    e = AudioQueueAllocateBuffer(queue, self.rate / 100 * f.mBytesPerFrame, &buf);
+    if (e == noErr) e = AudioQueueEnqueueBuffer(queue, buf, 0, NULL);
+  }
+  if (e == noErr) e = AudioQueueStart(queue, NULL);
+  if (e == noErr) self.queue = queue;
+  else if (queue) AudioQueueDispose(queue, true);
+  LOG("microphone: stream=%u rate=%u channels=%u format=%u status=%d", self.streamId, self.rate, rt->channels, self.format, (int)e);
+}
+/* On g_audio_queue. No callback runs after this returns. */
+- (void)stopInput {
+  if (!self.queue) return;
+  AudioQueueDispose(self.queue, true);
+  self.queue = NULL;
+  LOG("microphone: stream=%u closed", self.streamId);
+}
 - (void)teardown {
+  [self stopInput];
   if (!self.unit) return;
   LOG("audio teardown: stream=%u step=stop begin", self.streamId);
   OSStatus stopped = AudioOutputUnitStop(self.unit);
@@ -206,8 +279,16 @@ static void resume_audio(void) {
     LOG("audio session: activate-enter");
     NSError *error = nil;
     AVAudioSession *session = [AVAudioSession sharedInstance];
-    BOOL active = [session setCategory:AVAudioSessionCategoryPlayback mode:AVAudioSessionModeDefault
-                              options:AVAudioSessionCategoryOptionMixWithOthers error:&error] &&
+    /* With the microphone, sound stays on the loudspeaker (this category's default is the earpiece) and on Bluetooth in
+     * full quality: the device's own microphone records, a headset's would turn the sound into a phone call's. */
+    BOOL mic = mic_on() &&
+               [session setCategory:AVAudioSessionCategoryPlayAndRecord mode:AVAudioSessionModeDefault
+                            options:AVAudioSessionCategoryOptionMixWithOthers | AVAudioSessionCategoryOptionDefaultToSpeaker |
+                                    AVAudioSessionCategoryOptionAllowBluetoothA2DP | AVAudioSessionCategoryOptionAllowAirPlay
+                              error:&error];
+    if (mic) [session setAllowHapticsAndSystemSoundsDuringRecording:YES error:nil]; /* else iOS holds the rumble back */
+    BOOL active = (mic || [session setCategory:AVAudioSessionCategoryPlayback mode:AVAudioSessionModeDefault
+                                       options:AVAudioSessionCategoryOptionMixWithOthers error:&error]) &&
                   [session setActive:YES error:&error];
     LOG("audio session: active=%d volume=%.2f rate=%.0f error=%ld", active, session.outputVolume,
         session.sampleRate, (long)error.code);
@@ -215,6 +296,7 @@ static void resume_audio(void) {
       LOG("audio route: %s", port.portType.UTF8String);
     if (!active) return;
     for (WsdAudio *audio in streams) {
+      if (audio.input && atomic_load_explicit(&audio.rt->running, memory_order_acquire)) [audio startInput];
       if (!audio.unit || atomic_load_explicit(&audio.rt->closed, memory_order_acquire) ||
           !atomic_load_explicit(&audio.rt->running, memory_order_acquire)) continue;
       OSStatus e = AudioOutputUnitStart(audio.unit);
@@ -344,11 +426,17 @@ static void send_resize(WsdWin *w) {
   if (code != -ENOSYS) LOG("client %d : requête %u refusée (%d)", self.pid, req, code);
   [self send:WSD_EV_ERROR payload:&e len:sizeof e];
 }
-- (void)audioOpen:(const struct wsd_audio_open *)o {
-  if (!self.fdQueue.count) { [self error:WSD_AUDIO_OPEN code:-EBADF]; return; }
+- (void)audioOpen:(const struct wsd_audio_open *)o input:(BOOL)input {
+  uint32_t type = input ? WSD_AUDIO_OPEN_INPUT : WSD_AUDIO_OPEN;
+  if (!self.fdQueue.count) { [self error:type code:-EBADF]; return; }
   int fd = self.fdQueue.firstObject.intValue;
   [self.fdQueue removeObjectAtIndex:0];
   if (!self.audio) self.audio = [NSMutableDictionary dictionary];
+  if (input && !mic_on()) { /* off for this game, or not allowed in iOS Settings */
+    close(fd);
+    [self error:type code:-ENOSYS];
+    return;
+  }
   uint32_t sample = o->format == WSD_AUDIO_S16 ? 2 : o->format == WSD_AUDIO_S24 ? 3 : o->format == WSD_AUDIO_U8 ? 1
                     : (o->format == WSD_AUDIO_S32 || o->format == WSD_AUDIO_F32) ? 4 : 0;
   struct stat st;
@@ -361,12 +449,12 @@ static void send_resize(WsdWin *w) {
       (uint64_t)o->ring_frames * o->frame_bytes || (delta % 8) || fstat(fd, &st) ||
       (uint64_t)st.st_size < o->offset + o->size) {
     close(fd);
-    [self error:WSD_AUDIO_OPEN code:-EINVAL];
+    [self error:type code:-EINVAL];
     return;
   }
   void *p = mmap(NULL, maplen, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)floor_off);
   close(fd);
-  if (p == MAP_FAILED) { [self error:WSD_AUDIO_OPEN code:-errno]; return; }
+  if (p == MAP_FAILED) { [self error:type code:-errno]; return; }
   WsdAudio *a = [WsdAudio new];
   a.streamId = o->stream_id;
   a.map = p;
@@ -376,11 +464,16 @@ static void send_resize(WsdWin *w) {
   rt->data = (uint8_t *)rt->ring + sizeof(struct wsd_audio_ring);
   rt->ring_frames = o->ring_frames;
   rt->frame_bytes = o->frame_bytes;
+  rt->channels = o->channels;
   rt->silence = o->format == WSD_AUDIO_U8 ? 0x80 : 0;
   a.rt = rt;
+  a.input = input;
+  a.rate = o->rate;
+  a.format = o->format;
   self.audio[@(o->stream_id)] = a;
   LOG("client %d : flux audio %u : format %u, %u Hz, %u canaux, anneau %u trames", self.pid, o->stream_id, o->format,
       o->rate, o->channels, o->ring_frames);
+  if (input) return; /* the microphone opens at START */
   struct wsd_audio_open open = *o;
   pid_t pid = self.pid;
   __weak WsdCli *weakSelf = self;
@@ -617,9 +710,9 @@ static void send_resize(WsdWin *w) {
   case WSD_SET_TITLE: case WSD_SET_FRAME_RATE: case WSD_WINDOW_SET_STYLE: case WSD_CURSOR_VISIBLE:
   case WSD_CURSOR_CLIP: case WSD_RELATIVE_MOUSE: case WSD_CURSOR_SET: case WSD_SCREEN_SAVER: case WSD_CURSOR_WARP:
     break; /* sans effet sur iOS pour l'instant */
-  case WSD_AUDIO_OPEN: {
+  case WSD_AUDIO_OPEN: case WSD_AUDIO_OPEN_INPUT: {
     NEED(wsd_audio_open);
-    [self audioOpen:m];
+    [self audioOpen:m input:type == WSD_AUDIO_OPEN_INPUT];
     break;
   }
   case WSD_AUDIO_START: case WSD_AUDIO_STOP: case WSD_AUDIO_RESET: case WSD_AUDIO_CLOSE: {
@@ -636,6 +729,7 @@ static void send_resize(WsdWin *w) {
           LOG("audio queue: stream=%u start-cancelled-inactive", stream);
           return;
         }
+        if (a.input) { [a startInput]; return; }
         LOG("audio queue: stream=%u start-enter unit=%d", stream, a.unit != NULL);
         if (!a.unit) return;
         OSStatus e = AudioOutputUnitStart(a.unit);
@@ -647,8 +741,9 @@ static void send_resize(WsdWin *w) {
       });
     } else if (type == WSD_AUDIO_STOP) {
       atomic_store_explicit(&a.rt->running, 0, memory_order_release);
-      dispatch_async(g_audio_queue, ^{ if (a.unit) AudioOutputUnitStop(a.unit); });
+      dispatch_async(g_audio_queue, ^{ [a stopInput]; if (a.unit) AudioOutputUnitStop(a.unit); });
     } else if (type == WSD_AUDIO_RESET) {
+      if (a.input) { [self error:type code:-EINVAL]; break; } /* the client reads this ring: it resets it itself */
       _Atomic uint64_t *wp = (_Atomic uint64_t *)&a.rt->ring->write_frames;
       atomic_store_explicit((_Atomic uint64_t *)&a.rt->ring->read_frames, atomic_load_explicit(wp, memory_order_acquire),
                             memory_order_release);
@@ -660,7 +755,7 @@ static void send_resize(WsdWin *w) {
     }
     break;
   }
-  case WSD_CURSOR_DEFINE: case WSD_APP_ICON: case WSD_AUDIO_OPEN_INPUT:
+  case WSD_CURSOR_DEFINE: case WSD_APP_ICON:
     if (self.fdQueue.count) { close(self.fdQueue.firstObject.intValue); [self.fdQueue removeObjectAtIndex:0]; }
     [self error:type code:-ENOSYS];
     break;

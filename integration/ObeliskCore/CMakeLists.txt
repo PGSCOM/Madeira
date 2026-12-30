@@ -27,6 +27,13 @@ foreach(lib OBELISK_FEXDARWIN_LIB OBELISK_LKD_LIB)
     message(FATAL_ERROR "Set ${lib} to an existing iOS archive")
   endif()
 endforeach()
+# Madeira shows its Microphone switch for Wine Linux games only when this engine records.
+file(STRINGS "${OBELISK_DISPLAY_DIR}/WsdServer.m" records REGEX "MADEIRA_MICROPHONE" LIMIT_COUNT 1)
+if(records)
+  set(OBELISK_MICROPHONE true)
+else()
+  set(OBELISK_MICROPHONE false)
+endif()
 configure_file(Info.plist.in ObeliskCore-Info.plist @ONLY)
 add_library(ObeliskCore SHARED
   ObeliskCore.cpp

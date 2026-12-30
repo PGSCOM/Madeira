@@ -1,5 +1,14 @@
 # Wine Linux changelog (madeira-linux)
 
+## Not released
+
+### Wine Linux
+- **Microphone.** Games on Wine Linux can record from the device's microphone, for voice chat and voice commands. Off by
+  default: the Microphone switch in the Session menu and in the game's Controls (`env.MADEIRA_MICROPHONE = 1`), from the
+  next launch on. The engine now answers `WSD_AUDIO_OPEN_INPUT` (`WsdServer.m`), which Wine's audio driver already sends.
+  It needs a rebuilt `ObeliskCore.framework`; with an older one the switch stays hidden for these games.
+  Compiled for iOS and checked on a host only: not built as an IPA and not tested on an iPhone.
+
 ## 0.3.1-eac (local, 24 Dec 2026, not published)
 
 camhoc's Madeira 0.3.1 (willfaust/Madeira `v0.3.1`, build 234) with our Wine Linux route of 0.2.216 carried over.

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Wine Linux engine, written by @twentyrru (github.com/User-8753102/madeira-linux). See THIRD-PARTY-NOTICES.md.
+import AVFAudio
 import Foundation
 import SwiftUI
 import Darwin
@@ -17,6 +18,10 @@ final class ObeliskLinuxSession: ObservableObject {
         return FileManager.default.fileExists(atPath: folder.appendingPathComponent("ObeliskCore.framework/ObeliskCore").path)
             && Bundle.main.url(forResource: "obelisk-guestfiles", withExtension: nil) != nil
     }
+    /// The bundled engine can record from the microphone (integration/ObeliskCore/CMakeLists.txt); older ones cannot.
+    static let recordsMicrophone: Bool = Bundle.main.privateFrameworksURL
+        .flatMap { Bundle(url: $0.appendingPathComponent("ObeliskCore.framework")) }?
+        .object(forInfoDictionaryKey: "ObeliskMicrophone") as? Bool ?? false
     @Published private(set) var status = "Not started"
     @Published private(set) var output = ""
     @Published private(set) var running = false
@@ -1063,6 +1068,12 @@ extension ObeliskLinuxSession {
             GamepadInput.shared.beginPadSession()
             GamepadInput.shared.reserveSessionSlot(touchControls: TouchControlsModel.shared.offersControllerInput)
             socketDirectory = try Self.prepareSocketDirectory()
+            // Before the window server starts: it sets the audio session up. When iOS still has to ask, the server takes
+            // the answer as Madeira becomes active again, long before the game is up.
+            let microphone = Self.recordsMicrophone && (entry.ownLine("env.MADEIRA_MICROPHONE") ?? MadeiraConfig.get("env.MADEIRA_MICROPHONE")) == "1"
+                && AVAudioApplication.shared.recordPermission != .denied
+            setenv("MADEIRA_MICROPHONE", microphone ? "1" : "0", 1)
+            if microphone { AVAudioApplication.requestRecordPermission { @Sendable _ in } }
             var rc = socketDirectory.withCString { loaded.displayStart($0, Int32(game.width), Int32(game.height)) }
             guard rc == 0 else { throw Failure.message("The Linux window server failed to start (\(rc)).") }
             loaded.metalCountersInstall()
