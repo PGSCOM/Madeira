@@ -22,6 +22,13 @@ if [[ "${GITHUB_ACTIONS:-}" == true && -s "$REPO_ROOT/app/Madeira/libmadeira_rpp
 fi
 
 cd "$BUILD_DIR"
+# Release builds must not carry the builder's home folder (panic locations name
+# ~/.cargo/registry/src/...). Rust's own sources are already /rustc/<hash>.
+# CARGO_ENCODED_RUSTFLAGS (0x1f-separated) keeps paths with spaces whole.
+export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$REPO_ROOT=."$'\x1f'"--remap-path-prefix=$HOME=/builder"
+# C and assembly built by crates (ring) through the cc crate: same mapping.
+# cc splits this on spaces; those crates sit under $HOME/.cargo, so $HOME is enough.
+export CFLAGS_aarch64_apple_ios="-ffile-prefix-map=$HOME=/builder"
 rustup target add "$TARGET"
 cargo build --release --locked --target "$TARGET"
 cp "target/$TARGET/release/libmadeira_rppairing.a" "$REPO_ROOT/app/Madeira/libmadeira_rppairing.a"

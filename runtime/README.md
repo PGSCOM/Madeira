@@ -5,6 +5,14 @@ branch's Linux engine works with. Madeira reads it from this repository (Setting
 Wine Linux › Download and install) and checks the download against its SHA-256. Madeira does not
 redistribute Voile: it downloads Zagrios's release archive.
 
+Since v26.3.0-26 Madeira also keeps the release's linux/wine (used as /opt/wine, with the 32-bit
+DLLs WoW64 needs) and linux/guest (/opt/obelisk).
+
+v26.3.0-27 (8 Dec 2026): engine rebuilt with -27's Neptune render server; not yet run on an iPhone.
+
+v26.3.0-28 (19 Dec 2026): engine rebuilt on voile-lkd ab14bb1, FEX ea5cd56, Neptune 852de35 and DXMT d4002d6
+(Madeira 0.2.216, local build 217); not yet run on an iPhone.
+
 Only change it after Rocket League (or another game) ran on an iPhone with the new release:
 the Neptune guest DLLs of the runtime have to match the engine in the app.
 

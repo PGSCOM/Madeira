@@ -1074,6 +1074,13 @@ struct LibraryEntry: Codable, Identifiable {
         entry.id = bigPictureID; entry.bigPicture = true; entry.graphicsAPI = "Steam"; entry.launchMode = "desktop"
         return entry
     }
+    /// The same Big Picture under Wine Linux (test): its own entry, so its engine and settings stay apart.
+    static let bigPictureLinuxID = UUID(uuidString: "5A0B2C44-9C1E-4D0F-8F2A-7B3E6D1C9A11")!
+    static var bigPictureLinuxEntry: LibraryEntry {
+        var entry = bigPictureEntry
+        entry.id = bigPictureLinuxID; entry.title = "Big Picture (Wine Linux)"; entry.engine = "linux"
+        return entry
+    }
     /// Madeira Dock's Steam folder inside the prefix (Windows path, Unix path), when its
     /// steam.exe is there. Its component set is PINNED (SteamRuntime: steamclient64.dll must be
     /// the build the Dock host supports), so the client UI must never run from it: steam.exe
@@ -1097,19 +1104,21 @@ struct LibraryEntry: Codable, Identifiable {
         let prefix = documents.appendingPathComponent("wine").path
         return ("C:\\Program Files\\Steam Big Picture", "\(prefix)/drive_c/Program Files/Steam Big Picture")
     }
-    /// ml2260: the Big Picture button (Stores tab, beside Windows Desktop) and its library card.
-    /// Off by default until device-tested; Settings > Appearance > "Steam Big Picture" (UserDefaults key bigPictureShown)
-    /// takes both away. The old compile flag MADEIRA_BIG_PICTURE_UI is no longer needed.
+    /// Big Picture (from camhoc's 0.2.181, ml2260): a switch in Settings › Appearance instead of the
+    /// compile flag MADEIRA_BIG_PICTURE_UI. On in this build: the Library's bar shows a Big Picture
+    /// button beside "+" and the library lists its card. Off takes both away.
     static let bigPictureKey = "bigPictureShown"
     static var bigPictureShown: Bool {
-        UserDefaults.standard.object(forKey: bigPictureKey) as? Bool ?? false
+        UserDefaults.standard.object(forKey: bigPictureKey) as? Bool ?? true
     }
-    /// Whether the library lists this entry: a Big Picture entry only while Big Picture is shown.
-    var listedInLibrary: Bool { bigPicture != true || Self.bigPictureShown }
     /// The Big Picture entry to open: the saved one if the library has it, else the built-in.
     @MainActor static func bigPictureTarget(in entries: [LibraryEntry]) -> LibraryEntry {
-        entries.first(where: { $0.bigPicture == true }) ?? .bigPictureEntry
+        // The Wine iOS entry only: the Wine Linux test entry is also bigPicture and would win once saved.
+        entries.first(where: { $0.id == bigPictureID }) ?? .bigPictureEntry
     }
+    /// Whether the library lists this entry: never a Big Picture entry in this build, which starts
+    /// Big Picture from its menu beside "+" (Twenty, 2 Dec: no Big Picture card in the library).
+    var listedInLibrary: Bool { bigPicture != true }
     /// The button is offered when Big Picture's folder has a client, or the Dock's steam.exe
     /// can seed one.
     static var steamClientInstalled: Bool {
@@ -3711,6 +3720,8 @@ struct LibraryView: View {
     /// and a Settings page are pushed inside their tab, so Back and the edge swipe work, the tab
     /// bar stays, and every tab keeps its own place (ux-review-0044 #1, #2).
     @State private var libraryPath = NavigationPath()
+    /// Settings › Appearance › Steam Big Picture: the Big Picture menu beside "+" in the Library.
+    @AppStorage(LibraryEntry.bigPictureKey) private var bigPictureButton = true
     @State private var storesPath = NavigationPath()
     @State private var downloadsPath = NavigationPath()
     @State private var settingsPath = NavigationPath()
@@ -6729,6 +6740,101 @@ struct OverlayStyleSettings: View {
 
 // Keep drag state in this small view. Global translation remains stable while
 // the view moves; local coordinates feed its own movement back in.
+// MARK: - Four-finger menu (pure)
+
+/// Settings › Appearance and the in-game menu's touch buttons: "Four-finger menu".
+/// On, the floating menu button is hidden and four fingers set down together,
+/// roughly side by side, open the game menu. Off by default.
+enum FourFingerMenu {
+    static let key = "madeiraFourFingerMenu"
+    /// The four touches must all go down within this many seconds of each other...
+    static let window = 0.5
+    /// ...no two neighbours (left to right) further apart than this...
+    static let maxGap = 170.0
+    /// ...nor closer (two touches that close are one finger's double report)...
+    static let minGap = 12.0
+    /// ...and in a row: the highest and lowest no more than this apart.
+    static let maxRise = 150.0
+
+    /// Touch points (any one coordinate space, in points) and when each went down.
+    static func matches(_ touches: [(point: CGPoint, down: Double)]) -> Bool {
+        guard touches.count == 4,
+              touches.allSatisfy({ $0.point.x.isFinite && $0.point.y.isFinite && $0.down.isFinite }) else { return false }
+        let downs = touches.map(\.down)
+        guard downs.max()! - downs.min()! <= window else { return false }
+        let ys = touches.map { Double($0.point.y) }
+        guard ys.max()! - ys.min()! <= maxRise else { return false }
+        let xs = touches.map { Double($0.point.x) }.sorted()
+        for i in 1..<xs.count {
+            let gap = xs[i] - xs[i - 1]
+            if gap < minGap || gap > maxGap { return false }
+        }
+        return true
+    }
+}
+
+// MARK: - Four-finger menu (UIKit)
+
+/// Watches every touch on a window and recognises only the four-finger tap.
+/// Until then it takes nothing (no delay, nothing cancelled), so the game and
+/// the touch controls see their touches as usual; once it fires, the four
+/// touches are cancelled in the game and the menu opens.
+final class FourFingerMenuWatch: UIGestureRecognizer {
+    /// When each live touch was first seen, shared by every window's watch:
+    /// the fourth finger may land in another window (the touch controls').
+    @MainActor private static var firstSeen: [ObjectIdentifier: Double] = [:]
+    private let fire: @MainActor () -> Void
+
+    /// `cancels`: once it fires, cancel the four touches in this window (the game's). Not in the
+    /// touch controls' window: SwiftUI never calls a cancelled drag's onEnded, so a control under
+    /// one of the four fingers would stay pressed; there the touches simply lift as usual.
+    init(_ fire: @escaping @MainActor () -> Void, cancels: Bool) {
+        self.fire = fire
+        super.init(target: nil, action: nil)
+        delaysTouchesBegan = false
+        delaysTouchesEnded = false
+        cancelsTouchesInView = cancels
+    }
+
+    /// Nothing stops the watch. UIKit's default lets any recogniser that begins first fail it: the
+    /// touch controls' drags (minimum distance 0) begin as a finger lands, the game view's pans as
+    /// one moves, so four fingers with one on a control or slightly sliding never opened the menu.
+    override func canBePrevented(by preventingGestureRecognizer: UIGestureRecognizer) -> Bool { false }
+    /// It stops the others only where it cancels touches (see `cancels`).
+    override func canPrevent(_ preventedGestureRecognizer: UIGestureRecognizer) -> Bool { cancelsTouchesInView }
+
+    @MainActor static func install(_ fire: @escaping @MainActor () -> Void) {
+        for window in UIApplication.shared.phoneScenes.compactMap({ $0 as? UIWindowScene }).flatMap(\.windows)
+            where !(window.gestureRecognizers ?? []).contains(where: { $0 is FourFingerMenuWatch }) {
+            window.addGestureRecognizer(FourFingerMenuWatch(fire, cancels: !(window is ControlsWindow)))
+        }
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        MainActor.assumeIsolated {
+            let live = (event.allTouches ?? touches).filter { $0.phase != .ended && $0.phase != .cancelled }
+            let ids = Set(live.map(ObjectIdentifier.init))
+            Self.firstSeen = Self.firstSeen.filter { ids.contains($0.key) }
+            for t in live where Self.firstSeen[ObjectIdentifier(t)] == nil {
+                Self.firstSeen[ObjectIdentifier(t)] = event.timestamp
+            }
+            guard UserDefaults.standard.bool(forKey: FourFingerMenu.key), live.count == 4 else { return }
+            let sample = live.map { (point: $0.location(in: nil), down: Self.firstSeen[ObjectIdentifier($0)] ?? event.timestamp) }
+            guard FourFingerMenu.matches(sample) else { return }
+            LogStore.shared.log("[four-finger] game menu opened")
+            fire()
+            state = .recognized
+        }
+    }
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) { finishIfIdle(event) }
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) { finishIfIdle(event) }
+    /// Every touch this window's watch tracks has lifted: let UIKit reset it.
+    private func finishIfIdle(_ event: UIEvent) {
+        let mine = (event.touches(for: self) ?? []).filter { $0.phase != .ended && $0.phase != .cancelled }
+        if mine.isEmpty && state == .possible { state = .failed }
+    }
+}
+
 struct LibraryFloatingItem: View {
     let isMenu: Bool
     let viewport: CGSize
@@ -6832,6 +6938,8 @@ struct LibraryHUD: View {
     /// The once-per-game "iPadOS refused the pointer lock" notice.
     @ObservedObject private var hw = HardwareInput.shared
     @AppStorage(TouchControlStyle.key) private var controlStyle = "glass"
+    /// Four fingers open the menu instead of the floating button (FourFingerMenu).
+    @AppStorage(FourFingerMenu.key) private var fourFingerMenu = false
     /// A Madeira Dock start: its status, failure and Show desktop (DockStartScreen).
     @ObservedObject private var dockStart = DockStartScreen.shared
     private let sessionTools = MadeiraConfig.flag("MADEIRA_SESSION_TOOLS")
@@ -6879,6 +6987,15 @@ struct LibraryHUD: View {
     @State private var steamStatus = SteamOnlineStatus.current
     @ObservedObject private var dockFriends = DockFriends.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    /// A session's HUD is on screen: the four-finger watch outlives it on the windows.
+    @MainActor static var hudShown = false
+    private func installFourFingerMenu() {
+        FourFingerMenuWatch.install {
+            let model = LibraryModel.shared
+            guard LibraryHUD.hudShown, !model.startingScreen, !model.menu else { return }
+            model.showMenu()
+        }
+    }
     var body: some View {
         GeometryReader { geo in
             ZStack(alignment: .topLeading) {
@@ -6929,7 +7046,7 @@ struct LibraryHUD: View {
                         .allowsHitTesting(false)
                         .transition(.opacity)
                 }
-                if !model.startingScreen { LibraryFloatingItem(isMenu: true, viewport: geo.size, insets: geo.safeAreaInsets) }
+                if !model.startingScreen && !fourFingerMenu { LibraryFloatingItem(isMenu: true, viewport: geo.size, insets: geo.safeAreaInsets) }
                 if model.menu {
                     Color.black.opacity(SessionMenuBackground.blur ? 0.3 : 0.5).ignoresSafeArea().onTapGesture { model.menu = false }.transition(.opacity)
                     (bindsPage ? AnyView(bindsMenu) : assistPage ? AnyView(assistMenu) : friendsPage ? AnyView(friendsMenu) : AnyView(menu))
@@ -6970,10 +7087,13 @@ struct LibraryHUD: View {
         }.ignoresSafeArea()
         .onAppear {
             model.saveCurrentProfile()
+            Self.hudShown = true
+            installFourFingerMenu()
             if model.startingScreen, !model.menu {
                 LibraryController.shared.configure(enabled: model.enabled, ownsInput: true)
             }
         }
+        .onDisappear { Self.hudShown = false }
         // (get-help-auto) Get Help over the starting screen: by itself a second after "Madeira Dock
         // stopped", or from its Get Help button; closing it goes back to the library.
         .modifier(GetHelpStartScreen())
@@ -6981,6 +7101,7 @@ struct LibraryHUD: View {
         // log) until the game shows; then the pad is the game's again.
         .onChange(of: model.startingScreen) { _, starting in
             if ClassicStart.on, !starting { LaunchCurtain.shared.dropArt() }   // (classic-start) the game's memory
+            if !starting { installFourFingerMenu() }   // the touch controls' window exists by now
             guard !model.menu else { return }
             LibraryController.shared.configure(enabled: model.enabled, ownsInput: starting)
             LogStore.shared.log("[pad-highlight] starting screen \(starting ? "takes" : "gives back") the controller")
@@ -7436,6 +7557,7 @@ struct LibraryHUD: View {
                     ForEach(TouchControlStyle.styles, id: \.id) { Text($0.name).tag($0.id) }
                 }.pickerStyle(.segmented).frame(maxWidth: 220)
             }
+            Toggle("Four-finger menu", isOn: $fourFingerMenu)
         }
     }
 
@@ -7595,6 +7717,7 @@ struct LibraryHUD: View {
                     ForEach(TouchControlStyle.styles, id: \.id) { Text($0.name).tag($0.id) }
                 }.pickerStyle(.segmented).frame(maxWidth: 220)
             }.padPicker("ss-style", $controlStyle, TouchControlStyle.styles.map(\.id), when: PadSessionMenu.on)
+            Toggle("Four-finger menu", isOn: $fourFingerMenu).padToggle("ss-four-finger", $fourFingerMenu, when: PadSessionMenu.on)
             let edit: () -> Void = { controls.visible = true; controls.editing = true; model.menu = false }
             Button("Edit Layout…", systemImage: "slider.horizontal.3", action: edit).padRow("ss-edit", when: PadSessionMenu.on, press: edit)
         }
@@ -8037,6 +8160,10 @@ struct LibraryMetrics: View {
     @State private var donatedMB = 0
     @State private var donorPoolMB = 0
     @State private var donorGuarded = 0
+    /// Wine Linux: LKD's donor and swap counters were found (ObeliskLinuxMetricsSample).
+    @State private var linuxDonorKnown = false
+    /// RAM + donated + swap: everything the game's memory occupies across the three tiers.
+    private var totalMB: Int { memory + donatedMB + swapFileMB }
     /// Half-second ticks; the figures change every `refresh` seconds (0.5, 1 or 2).
     private let ticks = Timer.publish(every: 0.5, on: .main, in: .common).autoconnect()
     /// ml2021: one cell per figure. A fixed width per cell (the widest value it can show)
@@ -8084,14 +8211,15 @@ struct LibraryMetrics: View {
         }
         if model.overlayFields.contains("RAM") { result.append(Cell(id: "ram", label: "MB", value: "\(memory)", width: 54)) }
         if model.overlayFields.contains("JIT memory") { result.append(Cell(id: "jit", label: "JIT MB", value: jitMemory, width: 78)) }
-        if model.overlayFields.contains("Swap & donor") && !ObeliskLinuxSession.shared.isGameSession {
-            if donorPoolMB > 0 { result.append(Cell(id: "donor", label: "DONOR", value: "\(donatedMB)", width: 54)) }
+        if model.overlayFields.contains("Swap & donor") {
+            if donorPoolMB > 0 || linuxDonorKnown { result.append(Cell(id: "donor", label: "DONOR", value: "\(donatedMB)", width: 54)) }
             if Self.swapDiskOverlay {
                 result.append(Cell(id: "swap", label: "SWAP", value: "\(swapDiskMB)", width: 54))
                 result.append(Cell(id: "swapas", label: "SWAP A/S", value: "\(swapFileMB)", width: 62))
             } else {
                 result.append(Cell(id: "swap", label: "SWAP", value: "\(swapFileMB)", width: 54))
             }
+            result.append(Cell(id: "total", label: "TOTAL", value: "\(totalMB)", width: 58))
         }
         if model.overlayFields.contains("Battery"), battery >= 0 { result.append(Cell(id: "bat", label: "BAT", value: "\(battery)%", width: 50)) }
         if model.overlayFields.contains("Thermal") {
@@ -8230,7 +8358,18 @@ struct LibraryMetrics: View {
                     let words = (JITPoolMeter.text(pool) ?? "").split(separator: " ")
                     jitMemory = pool.exhausted > 0 ? "FULL" : words.count > 1 ? String(words[1]) : "–"
                 }
-                if model.overlayFields.contains("Swap & donor") && !ObeliskLinuxSession.shared.isGameSession {
+                if model.overlayFields.contains("Swap & donor") && ObeliskLinuxSession.shared.isGameSession {
+                    // Wine Linux: LKD's own donor and swap counters, as the measurement log reads them.
+                    var m = ObeliskLinuxMetricsData()
+                    ObeliskLinuxMetricsSample(&m)
+                    linuxDonorKnown = m.lkd_counters & 1 != 0
+                    donatedMB = linuxDonorKnown ? Int(m.donor_used >> 20) : 0
+                    donorPoolMB = linuxDonorKnown ? Int(m.donor_total >> 20) : 0
+                    swapFileMB = m.lkd_counters & 2 != 0 ? Int(m.swap_disk >> 20) : 0
+                    swapDiskMB = swapFileMB   // LKD counts the swap file's disk use only
+                    donorGuarded = 0
+                } else if model.overlayFields.contains("Swap & donor") {
+                    linuxDonorKnown = false
                     var file: UInt64 = 0, donated: UInt64 = 0, pool: UInt64 = 0, guarded: UInt64 = 0
                     madeira_swap_overlay_stats(&file, &donated, &pool, &guarded)
                     swapFileMB = Int(file); donatedMB = Int(donated); donorPoolMB = Int(pool); donorGuarded = Int(guarded)
@@ -8278,14 +8417,15 @@ struct LibraryMetrics: View {
         if model.overlayFields.contains("RAM") { result.append("\(memory) MB") }
         // The memory games' code runs from; "FULL" once a DLL did not fit (JITPoolMeter).
         if model.overlayFields.contains("JIT memory") { result.append(JITPoolMeter.text(JITPoolMeter.current) ?? "JIT —") }
-        if model.overlayFields.contains("Swap & donor") && !ObeliskLinuxSession.shared.isGameSession {
+        if model.overlayFields.contains("Swap & donor") {
             // RAM above is the app's own footprint; donated memory is billed to the
             // extension's ledger, so it is shown beside it rather than added to it.
-            if donorPoolMB > 0 {
+            if donorPoolMB > 0 || linuxDonorKnown {
                 result.append(donorGuarded > 0 ? "Donated \(donatedMB)/\(donorPoolMB) MB (\(donorGuarded) guarded)"
                                                : "Donated \(donatedMB)/\(donorPoolMB) MB")
             }
             result.append(Self.swapDiskOverlay ? "Swap \(swapDiskMB) MB (A/S \(swapFileMB) MB)" : "Swap \(swapFileMB) MB")
+            result.append("Total \(totalMB) MB")
         }
         if model.overlayFields.contains("Battery"), battery >= 0 { result.append("\(battery)%") }
         if model.overlayFields.contains("Thermal") {
@@ -8960,6 +9100,29 @@ extension LibraryView {
                     .toolbar {
                         if LibrarySelect.enabled && StorageUsage.deleteEnabled {
                             ToolbarItem(placement: .topBarTrailing) { LibrarySelectButton() }
+                        }
+                        // Steam Big Picture beside "+" (Settings › Appearance › Steam Big Picture).
+                        if bigPictureButton {
+                            ToolbarItem(placement: .topBarTrailing) {
+                                // A tap opens the engine choice: Wine iOS, or Wine Linux (test, its folder mounted read-write).
+                                Menu {
+                                    Button {
+                                        var entry = LibraryEntry.bigPictureTarget(in: model.entries); entry.engine = nil
+                                        lookPlay(entry)
+                                    } label: {
+                                        Label(L("Wine iOS"), systemImage: "iphone")
+                                    }
+                                    Button {
+                                        var entry = model.entries.first(where: { $0.id == LibraryEntry.bigPictureLinuxID }) ?? .bigPictureLinuxEntry
+                                        entry.engine = "linux"
+                                        lookPlay(entry)
+                                    } label: {
+                                        Label(L("Wine Linux (test)"), systemImage: "server.rack")
+                                    }
+                                } label: {
+                                    Label(L("Steam Big Picture"), systemImage: "gamecontroller")
+                                }
+                            }
                         }
                         ToolbarItem(placement: .topBarTrailing) {
                             Button { browser = true } label: { Label(L("Add a Game"), systemImage: "plus") }

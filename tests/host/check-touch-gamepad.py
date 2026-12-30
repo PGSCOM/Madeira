@@ -134,10 +134,63 @@ keyboardMenu.configure([], acceptingInput: false) // user actually hides/removes
 assert(!keyboardMenu.connected && keyboardMenu.sample == GamepadSample())
 keyboardMenu.configure([a], acceptingInput: false)
 assert(!keyboardMenu.connected) // hidden source cannot resurrect during a menu
+// Steering wheel: the finger's turn around the centre steers the left stick's X axis.
+assert(TouchPadAction.supported("Wheel"))
+let wheelRight = TouchPadAction.sample("Wheel", x: 1)
+assert(wheelRight.lx == 32767 && wheelRight.ly == 0 && wheelRight.rx == 0 && wheelRight.buttons == 0)
+assert(TouchPadAction.sample("Wheel", x: -0.5).lx == -16384)
+func polar(_ degrees: Double, _ r: Double = 100) -> (Double, Double) {
+    (r * cos(degrees * .pi / 180), r * sin(degrees * .pi / 180))   // screen coords: +angle is clockwise
+}
+var wheel = SteeringWheel()
+var (px, py) = polar(-90)        // grab the top of the rim
+assert(wheel.track(dx: px, dy: py, radius: 100) == 0)   // grabbing does not steer
+(px, py) = polar(-45)            // turn 45 degrees clockwise
+assert(abs(wheel.track(dx: px, dy: py, radius: 100) - 0.5) < 1e-9)
+(px, py) = polar(30)             // past full lock: clamped
+assert(wheel.track(dx: px, dy: py, radius: 100) == 1)
+(px, py) = polar(-90)            // back to the top: 120 degrees anticlockwise from the clamp
+assert(abs(wheel.track(dx: px, dy: py, radius: 100) - (-30.0 / 90.0)) < 1e-9)
+// Crossing the +-180 degree seam does not jump.
+var seam = SteeringWheel()
+(px, py) = polar(170); seam.track(dx: px, dy: py, radius: 100)
+(px, py) = polar(-170)
+assert(abs(seam.track(dx: px, dy: py, radius: 100) - (20.0 / 90.0)) < 1e-9)
+// Through the hub: not tracked, and leaving it re-anchors without a jump.
+var hub = SteeringWheel()
+(px, py) = polar(0); hub.track(dx: px, dy: py, radius: 100)
+assert(hub.track(dx: 1, dy: 1, radius: 100) == 0)
+(px, py) = polar(180)
+assert(hub.track(dx: px, dy: py, radius: 100) == 0)
+assert(hub.track(dx: .nan, dy: 0, radius: 100) == 0)
+// Slide between buttons: leaving a button releases it, the one slid onto is pressed.
+assert(PadSlideHit.isSlideButton("A") && PadSlideHit.isSlideButton("RT") && PadSlideHit.isSlideButton("D↑"))
+assert(!PadSlideHit.isSlideButton("LS") && !PadSlideHit.isSlideButton("RS") && !PadSlideHit.isSlideButton("Wheel"))
+let buttonA = CGRect(x: 0, y: 0, width: 50, height: 50)      // round
+let buttonB = CGRect(x: 60, y: 0, width: 50, height: 50)     // round, 10 pt gap
+let bumper = CGRect(x: 0, y: 100, width: 90, height: 40)     // wide: hit as a rectangle
+let frames = [buttonA, buttonB, bumper]
+assert(PadSlideHit.pick(CGPoint(x: 25, y: 25), frames: frames, current: nil) == 0)
+assert(PadSlideHit.pick(CGPoint(x: 2, y: 2), frames: frames, current: nil) == nil)    // round: the corner is outside
+assert(PadSlideHit.pick(CGPoint(x: 2, y: 102), frames: frames, current: nil) == 2)  // wide: the corner is inside
+assert(PadSlideHit.pick(CGPoint(x: 55, y: 25), frames: frames, current: 0) == 0)    // rim slop keeps A held
+assert(PadSlideHit.pick(CGPoint(x: 55, y: 25), frames: frames, current: nil) == nil) // but does not grab it
+assert(PadSlideHit.pick(CGPoint(x: 70, y: 25), frames: frames, current: 0) == 1)    // slid onto B
+assert(PadSlideHit.pick(CGPoint(x: 85, y: 70), frames: frames, current: 1) == nil)  // between buttons: nothing
+assert(PadSlideHit.pick(CGPoint(x: CGFloat.nan, y: 0), frames: frames, current: nil) == nil)
+// The hold is keyed by the finger, so the new button replaces the old one's.
+var slide = TouchGamepadState()
+let ca = UUID(), cb = UUID(), finger = UUID()
+slide.configure([ca, cb])
+slide.update(owner: finger, control: ca, value: TouchPadAction.sample("A"))
+slide.update(owner: finger, control: cb, value: TouchPadAction.sample("B"))
+assert(slide.sample.buttons == 0x2000)
+slide.update(owner: finger, control: cb, value: nil)
+assert(slide.sample.buttons == 0)
 print("PASS: touch mappings, independent holds, lifecycle clearing, analogue ranges, physical merge and session slot")
 '''
 with tempfile.TemporaryDirectory(prefix='madeira-touch-pad-') as tmp:
     src, exe = Path(tmp) / 'main.swift', Path(tmp) / 'check'
-    src.write_text('import Foundation\n' + pure + tests)
+    src.write_text('import Foundation\n#if canImport(CoreGraphics)\nimport CoreGraphics\n#endif\n' + pure + tests)
     subprocess.run([os.environ.get('SWIFTC', 'swiftc'), str(src), '-o', str(exe)], check=True)
     subprocess.run([str(exe)], check=True)

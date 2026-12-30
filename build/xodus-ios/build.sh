@@ -18,6 +18,11 @@ cd "$BUILD_DIR"
 if ! command -v protoc >/dev/null 2>&1; then
     brew install protobuf
 fi
+# Release builds must not carry the builder's home folder (panic locations name
+# ~/.cargo/git/checkouts/... and ~/.cargo/registry/src/...), as build/rppairing-ios.
+# CARGO_ENCODED_RUSTFLAGS (0x1f-separated) keeps paths with spaces whole.
+export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$REPO_ROOT=."$'\x1f'"--remap-path-prefix=$HOME=/builder"
+export CFLAGS_aarch64_apple_ios="-ffile-prefix-map=$HOME=/builder"
 rustup target add "$TARGET"
 cargo build --release --target "$TARGET"
 cp "target/$TARGET/release/libmadeira_xodus.a" "$REPO_ROOT/app/Madeira/libmadeira_xodus.a"
