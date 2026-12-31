@@ -43,7 +43,7 @@ nonisolated(unsafe) var switches: [String: Bool] = [:]
 struct MadeiraConfig { static func flag(_ k: String, fallback: Bool = true) -> Bool { switches[k] ?? fallback } }
 class LogStore { nonisolated(unsafe) static let shared = LogStore(); func log(_ s: String) {} }
 nonisolated(unsafe) var buzzes = 0
-enum FeedbackStyle { case light }
+enum FeedbackStyle { case light, rigid }
 class UIImpactFeedbackGenerator { init(style: FeedbackStyle) {}; func impactOccurred() { buzzes += 1 } }
 class UISelectionFeedbackGenerator { func selectionChanged() { buzzes += 1 } }
 '''
@@ -65,9 +65,16 @@ class UIApplication { nonisolated(unsafe) static let shared = UIApplication(); v
 class UIEvent {}
 class UIColor { nonisolated(unsafe) static let clear = UIColor() }
 class UITouch: Hashable {
-    func location(in v: UIView) -> CGPoint { .zero }
+    func location(in v: UIView?) -> CGPoint { .zero }
     static func == (a: UITouch, b: UITouch) -> Bool { a === b }
     func hash(into h: inout Hasher) { h.combine(ObjectIdentifier(self)) }
+}
+// Sliding between buttons is off here (env.MADEIRA_PAD_SLIDE = 0).
+class PadSlide {
+    nonisolated(unsafe) static let shared = PadSlide(); static let enabled = false
+    func register(_ v: TouchPadView) {}; func unregister(_ v: TouchPadView) {}; func holders(of v: TouchPadView) -> Int { 0 }
+    func move(_ o: UUID, to v: TouchPadView?, haptic: Bool = true) {}; func view(at p: CGPoint, owner: UUID) -> TouchPadView? { nil }
+    func release(_ o: UUID) {}
 }
 class UIView {
     var bounds = CGRect(x: 0, y: 0, width: 64, height: 64); var isMultipleTouchEnabled = false

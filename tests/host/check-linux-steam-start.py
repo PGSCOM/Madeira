@@ -31,7 +31,7 @@ if swiftc:
         "voile-v1/steam/steamclient.dll": "steam/steamclient.dll",
         "voile-v1/steam/steamclient64.dll": "steam/steamclient64.dll",
         "voile-v1/linux/steam/steamclient64.dll": "nil", "voile-v1/steam/other.dll": "nil",
-        "voile-v1/linux/guest/steam-hostpid.so": "nil", 
+        "voile-v1/linux/guest/steam-hostpid.so": "guest/steam-hostpid.so",   # mounted at /opt/obelisk
         "voile-v1/linux/steam/linux64/../../x": "nil", "voile-v1/linux/root/usr/bin/sh": "root/usr/bin/sh",
         "voile-v1/linux/windows/d3d11.dll": "windows/d3d11.dll", "voile-v1/runtime.json": "runtime.json",
     }

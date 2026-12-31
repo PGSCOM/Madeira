@@ -56,7 +56,7 @@ if not swiftc:
 
 controller = lib[lib.index('final class LibraryController'):lib.index('enum FrontendChoice')]
 overlay = lib[lib.index('.position(x: geo.size.width / 2, y: geo.size.height / 2)'):]
-appear = body(overlay, 'model.saveCurrentProfile()\n            if model.startingScreen, !model.menu ')
+appear = body(overlay, 'installFourFingerMenu()\n            if model.startingScreen, !model.menu ')
 starting = body(overlay, '.onChange(of: model.startingScreen) { _, starting in'[:-len(' _, starting in')]).replace('_, starting in', '', 1)
 launching = ''
 if '.onChange(of: model.launching)' in overlay:
@@ -95,6 +95,7 @@ final class LogStore: @unchecked Sendable { static let shared = LogStore(); func
 enum LogTrail { static func pressedUnused(_ b: UInt32) {} ; static let ring = ""; static func pressed(_ s: String, ownsMenus: Bool, before: String) {} }
 enum ClassicStart { static let on = false }
 final class LaunchCurtain { nonisolated(unsafe) static let shared = LaunchCurtain(); func dropArt() {} }
+func installFourFingerMenu() {}
 enum PadLayer { static let root = "root" }
 enum PadLayerKeep { static let on = true }
 enum PadPopKeep { static let on = true }
